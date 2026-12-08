@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: smart-boarding-system
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: COORDINATOR_PATH
+        sync: false
