@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
+<title>Bus Coordinator</title><link rel="stylesheet" href="/style.css">
+<script src="/assets/html5-qrcode.min.js"></script></head>
+<body><header><span>Bus Coordinator</span><div class="hdr-actions"><a href="__BASE__/home">Home</a></div></header>
+<main>
+<div class="card tripbar"><div><label style="margin-top:0">Trip</label><input value="Lonavala - Mumbai" readonly></div><button class="alt" id="dropBtn">Drop</button></div>
+<div class="stats card">
+  <div class="stat"><b id="sTotal">0</b>Registered</div>
+  <div class="stat w"><b id="sBoarded">0</b>Boarded</div>
+  <div class="stat"><b id="sPending">0</b>Pending</div>
+</div>
+<div class="card center">
+  <div id="reader"></div>
+  <button id="startScan">Start Camera Scan</button>
+  <button class="alt" id="stopScan" style="display:none">Stop</button>
+  <label>Or search by Employee ID</label>
+  <input id="manual" placeholder="Employee ID"><button class="alt" id="manualBtn">Search</button>
+</div>
+<div class="card"><h3>Passenger List</h3>
+  <div class="tabs"><button class="tab active" id="tabPending">Pending (0)</button><button class="tab" id="tabBoarded">Boarded (0)</button></div>
+  <div style="overflow-x:auto"><table><thead id="thead"></thead><tbody id="list"></tbody></table></div>
+</div>
+<div class="center"><button class="danger-out small" id="clearBtn">Delete all records</button></div>
+</main>
+<div class="overlay" id="overlay" style="display:none"><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
+<script>
+const BASE = '__BASE__';
+const $ = (id) => document.getElementById(id);
+let scanner = null, lastCode = '', lastTime = 0, tab = 'pending', data = { employees: [] }, modalOpen = false, audioCtx = null;
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const local = (s) => s ? new Date(s.replace(' ', 'T') + 'Z').toLocaleString() : '';
+const api = (u, o) => fetch(BASE + u, o);
+
+// ---- Feedback: vibrate when a record is found (short beep where vibration is not supported, e.g. iPhone)
+function initAudio() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  } catch (e) {}
+}
+function feedback() {
+  if (navigator.vibrate) { navigator.vibrate(200); return; }
+  try {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = 880; g.gain.value = 0.15; o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + 0.15);
+  } catch (e) {}
+}
+
+// ---- Popup
+function openModal(p, note) {
+  modalOpen = true;
+  $('modal').innerHTML = `<h3>Employee Details</h3><div class="info">
+    <span>Name</span><span>${esc(p.name)}</span><span>Employee ID</span><span>${esc(p.emp_id)}</span>
+    <span>Contact Number</span><span>${esc(p.phone)}</span><span>Trip</span><span>Lonavala - Mumbai</span>
+    <span>Status</span><span>${p.boarded ? 'Boarded (' + esc(local(p.boarded_at)) + ')' : 'Pending'}</span></div>
+    ${note || ''}
+    <div class="actions">${p.boarded ? '' : '<button id="boardBtn">Board</button>'}<button class="alt" id="closeBtn">Close</button></div>`;
+  $('overlay').style.display = 'flex';
+  $('closeBtn').onclick = closeModal;
+  if (!p.boarded) $('boardBtn').onclick = () => board(p.emp_id);
+}
+function closeModal() { modalOpen = false; $('overlay').style.display = 'none'; }
+$('overlay').addEventListener('click', e => { if (e.target === $('overlay')) closeModal(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && modalOpen) closeModal(); });
+const alreadyNote = (p) => `<div class="msg">${esc(p.name)} has already boarded the bus.</div>`;
+
+// ---- Lookup (scan or search)
+async function lookup(code) {
+  code = code.trim(); if (!code || modalOpen) return;
+  if (code === lastCode && Date.now() - lastTime < 4000) return; // ignore repeated camera frames
+  lastCode = code;
+  try {
+    const res = await api('/api/employees/' + encodeURIComponent(code));
+    const p = await res.json();
+    if (!res.ok) { alert(p.error); return; }
+    feedback();
+    openModal(p, p.boarded ? alreadyNote(p) : '');
+  } catch (e) { alert('Could not reach the server.'); }
+  finally { lastTime = Date.now(); }
+}
+async function board(id) {
+  const res = await api(`/api/employees/${encodeURIComponent(id)}/board`, { method: 'POST' });
+  const d = await res.json();
+  if (res.ok) openModal(d, '<div class="msg">Boarded successfully.</div>');
+  else if (d.employee) openModal(d.employee, alreadyNote(d.employee));
+  else alert(d.error);
+  refresh();
+}
+
+// ---- Dashboard
+async function refresh() {
+  try {
+    const d = await (await api('/api/dashboard')).json();
+    data = d;
+    $('sTotal').textContent = d.total; $('sBoarded').textContent = d.boarded; $('sPending').textContent = d.pending;
+    $('tabPending').textContent = `Pending (${d.pending})`; $('tabBoarded').textContent = `Boarded (${d.boarded})`;
+    renderList();
+  } catch (e) { console.error(e); }
+}
+function renderList() {
+  const boarded = tab === 'boarded';
+  const rows = data.employees.filter(p => !!p.boarded === boarded);
+  $('tabPending').classList.toggle('active', !boarded); $('tabBoarded').classList.toggle('active', boarded);
+  $('thead').innerHTML = boarded
+    ? '<tr><th>Name</th><th>Employee ID</th><th>Contact</th><th>Boarded At</th><th>Action</th></tr>'
+    : '<tr><th>Name</th><th>Employee ID</th><th>Contact</th></tr>';
+  $('list').innerHTML = rows.map(p => boarded
+    ? `<tr><td>${esc(p.name)}</td><td>${esc(p.emp_id)}</td><td>${esc(p.phone)}</td><td>${esc(local(p.boarded_at))}</td>
+       <td><button class="small danger" data-drop="${esc(p.emp_id)}" data-name="${esc(p.name)}">Drop</button></td></tr>`
+    : `<tr><td>${esc(p.name)}</td><td>${esc(p.emp_id)}</td><td>${esc(p.phone)}</td></tr>`).join('')
+    || `<tr><td colspan="5">No ${boarded ? 'boarded' : 'pending'} passengers.</td></tr>`;
+}
+$('tabPending').onclick = () => { tab = 'pending'; renderList(); };
+$('tabBoarded').onclick = () => { tab = 'boarded'; renderList(); };
+$('list').onclick = async (e) => {
+  const b = e.target.closest('[data-drop]'); if (!b) return;
+  if (!confirm(`Drop ${b.dataset.name}? They will be marked Pending and must scan again.`)) return;
+  const res = await api(`/api/employees/${encodeURIComponent(b.dataset.drop)}/drop`, { method: 'POST' });
+  if (!res.ok) alert((await res.json()).error);
+  lastCode = ''; refresh();
+};
+
+// ---- Controls
+$('startScan').onclick = async () => {
+  initAudio();
+  if (typeof Html5Qrcode === 'undefined') return alert('Scanner library failed to load. Check internet or use search.');
+  try {
+    scanner = new Html5Qrcode('reader');
+    await scanner.start({ facingMode: 'environment' }, { fps: 10, qrbox: 240 }, txt => lookup(txt));
+    $('startScan').style.display = 'none'; $('stopScan').style.display = 'inline-block';
+  } catch (e) { alert('Camera error: ' + e + '\nCamera needs HTTPS or localhost. You can use search.'); }
+};
+$('stopScan').onclick = async () => {
+  if (scanner) { await scanner.stop(); scanner.clear(); scanner = null; }
+  $('startScan').style.display = 'inline-block'; $('stopScan').style.display = 'none';
+};
+$('manualBtn').onclick = () => { initAudio(); lastCode = ''; lookup($('manual').value); };
+$('manual').addEventListener('keydown', e => { if (e.key === 'Enter') $('manualBtn').click(); });
+$('dropBtn').onclick = async () => {
+  if (!confirm('Drop all passengers? Every passenger status will be reset to Pending and all passengers must scan again.')) return;
+  const res = await api('/api/drop', { method: 'POST' });
+  if (!res.ok) return alert((await res.json()).error || 'Drop failed.');
+  lastCode = '';
+  alert('All passengers dropped. Boarding can start again from the beginning.');
+  refresh();
+};
+$('clearBtn').onclick = async () => {
+  if (prompt('This permanently deletes ALL registered employees and boarding records.\nType DELETE to confirm.') !== 'DELETE') return;
+  const res = await api('/api/records/clear', { method: 'POST' });
+  if (!res.ok) return alert('Delete failed.');
+  lastCode = ''; refresh();
+};
+setInterval(refresh, 5000);
+refresh();
+</script></body></html>
